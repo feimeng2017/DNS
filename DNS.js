@@ -140,6 +140,12 @@ var snifferConfig = {
   ]
 };
 
+// 境外 DoH 使用 IP 端点，并固定经国外代理连接。
+var foreignDns = [
+  "https://1.1.1.1/dns-query#国外代理",
+  "https://8.8.8.8/dns-query#国外代理"
+];
+
 var dnsConfig = {
   "enable": true,
   "ipv6": true,
@@ -150,7 +156,8 @@ var dnsConfig = {
   "use-system-hosts": false,
   "enhanced-mode": "fake-ip",
   "fake-ip-range": "198.18.0.1/16",
-  "fake-ip-range6": "2001:2::1/64",
+  // 与 tun.inet6-address (2001:2::1/126) 错开，同属 RFC 5180 (2001:2::/48) 且互不重叠
+  "fake-ip-range6": "2001:2:0:1::1/64",
   "fake-ip-filter-mode": "blacklist",
   "fake-ip-filter": [
     "geosite:private",
@@ -168,28 +175,18 @@ var dnsConfig = {
     "*.ntp.org.cn",
     "+.pool.ntp.org"
   ],
-  "default-nameserver": [
-    "223.5.5.5",
-    "119.29.29.29",
-    "2400:3200::1",
-    "2402:4e00::"
-  ],
+  // 国内 DoH 的引导解析保留 IPv4，避免依赖物理网卡的 IPv6。
+  "default-nameserver": ["223.5.5.5", "119.29.29.29"],
   "direct-nameserver": [
     "https://dns.alidns.com/dns-query",
     "https://doh.pub/dns-query"
   ],
-  "nameserver": [
-    "https://cloudflare-dns.com/dns-query",
-    "https://dns.google/dns-query"
-  ],
+  "nameserver": foreignDns.slice(),
   "nameserver-policy": {
     "geosite:private": [
       "system"
     ],
-    "+.googleapis.cn": [
-      "https://cloudflare-dns.com/dns-query#国外代理",
-      "https://dns.google/dns-query#国外代理"
-    ],
+    "+.googleapis.cn": foreignDns.slice(),
     "geosite:apple-cn": [
       "https://dns.alidns.com/dns-query",
       "https://doh.pub/dns-query"
@@ -269,6 +266,10 @@ var rules = [].concat(
     "PROCESS-NAME,com.tencent.wework,国内直连",  // Android 企业微信
     "PROCESS-NAME,com.tencent.wemeet.app,国内直连", // Android 腾讯会议
 
+    // ================= 1c. 阻断 DoT / DoQ (TCP/UDP 853) 绕过 dns-hijack =================
+    // 防止系统或应用直连国内/第三方 853 加密 DNS 绕过 Fake-IP 与端口 53 劫持，强制退回内核 DNS 统一分流
+    "DST-PORT,853,REJECT",
+
     // ================= 2. STUN / TURN 高优先级捕获层（附 UDP REJECT 防穿透兜底） =================
     // 捕获浏览器及非特权应用的 STUN/TURN 探测；若手动切换为不支持 UDP 的单节点，相邻 REJECT 阻断 UDP 防止向下穿透泄露
     "GEOSITE,category-stun,国外代理",
@@ -289,7 +290,9 @@ var rules = [].concat(
 
     // ================= 4. 海外域名与规则集优先分流（浏览器下载海外资源直接走此层） =================
     "RULE-SET,Telegram,国外代理",
+    "AND,((NETWORK,udp),(RULE-SET,Telegram)),REJECT",
     "GEOSITE,geolocation-!cn,国外代理",
+    "AND,((NETWORK,udp),(GEOSITE,geolocation-!cn)),REJECT",
 
     // ================= 5. 未知域名/纯 IP 的国内 UDP 443/8443 抑制 =================
     // 置于 geolocation-!cn 之后：消除海外 QUIC 的同步 DNS 阻塞，同时阻断未收录国内 CDN 站点的 HTTP/3 及 443/8443 裸 IP STUN
