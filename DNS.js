@@ -120,6 +120,9 @@ var ruleProviders = {
 
 var snifferConfig = {
   "enable": true,
+  "force-dns-mapping": true,
+  "parse-pure-ip": true,
+  "override-destination": true,
   "sniff": {
     "HTTP": {
       "ports": [80, "8080-8880"],
@@ -172,7 +175,7 @@ var dnsConfig = {
     "time.*.gov",
     "time.*.apple.com",
     "time1.cloud.tencent.com",
-    "*.ntp.org.cn",
+    "+.ntp.org.cn",
     "+.pool.ntp.org"
   ],
   // 国内 DoH 的引导解析保留 IPv4，避免依赖物理网卡的 IPv6。
@@ -212,32 +215,42 @@ var tunConfig = {
   "auto-detect-interface": true,
   "strict-route": true,
   "route-exclude-address": [
-    "192.168.0.0/16",
+    "0.0.0.0/8",
     "10.0.0.0/8",
-    "172.16.0.0/12",
     "100.64.0.0/10",
+    "127.0.0.0/8",
     "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
     "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::/128",
+    "::1/128",
     "fc00::/7",
     "fe80::/10",
+    "fec0::/10",
     "ff00::/8"
   ]
 };
 
 var rules = [].concat(
   [
-    // 局域网/私有地址硬 DIRECT：用于显式代理端口入站及规则兜底；
-    // TUN route-exclude-address 另在 OS 路由层排除
-    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    // 局域网/私有与保留地址硬 DIRECT：用于显式代理端口入站及规则兜底；
+    // TUN route-exclude-address 另在 OS 路由层一一对应排除
+    "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
     "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
     "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+    "IP-CIDR,240.0.0.0/4,DIRECT,no-resolve",
+    "IP-CIDR6,::/128,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
     "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
     "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+    "IP-CIDR6,fec0::/10,DIRECT,no-resolve",
     "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
 
     // 基础必要国外代理服务
@@ -353,7 +366,7 @@ function main(config) {
   var groupLoadBalance = mergeOptions(loadBalanceBaseOption, {
     "name": "国外负载均衡",
     "type": "load-balance",
-    "strategy": "round-robin",
+    "strategy": "consistent-hashing",
     "include-all": true,
     "exclude-filter": "官网|套餐|流量|异常|剩余",
     "empty-fallback": "REJECT",
@@ -388,20 +401,23 @@ function main(config) {
   config["tcp-concurrent"] = true;
   config["find-process-mode"] = "strict";
 
+  var existingTun = (config["tun"] && typeof config["tun"] === "object") ? config["tun"] : {};
   config["sniffer"] = snifferConfig;
   config["dns"] = dnsConfig;
-  config["tun"] = tunConfig;
+  config["tun"] = mergeOptions(existingTun, tunConfig);
   config["proxy-groups"] = proxyGroups;
   config["rule-providers"] = ruleProviders;
   config["rules"] = rules;
 
-  config["geodata-mode"] = true;
+  config["geodata-mode"] = false;
+  config["geodata-loader"] = "memconservative";
+  config["geosite-matcher"] = "succinct";
   config["geo-auto-update"] = true;
   config["geo-update-interval"] = 720; // 720 小时 (30 天)
   config["geox-url"] = {
     "geoip": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
     "geosite": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-    "mmdb": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb",
+    "mmdb": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
     "asn": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
   };
 
