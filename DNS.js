@@ -149,6 +149,18 @@ var foreignDns = [
   "https://8.8.8.8/dns-query#国外代理"
 ];
 
+// 国内 DoH 使用官方 IPv4 端点（证书 SAN 均含对应 IP），免去明文 53 引导与物理网卡 IPv6 依赖。
+var directDns = [
+  "https://223.5.5.5/dns-query",
+  "https://1.12.12.12/dns-query"
+];
+
+// 用于 nameserver-policy：显式标注 #DIRECT，在 respect-rules: true 下直接出站不回查路由规则表。
+var directPolicyDns = [
+  "https://223.5.5.5/dns-query#DIRECT",
+  "https://1.12.12.12/dns-query#DIRECT"
+];
+
 var dnsConfig = {
   "enable": true,
   "ipv6": true,
@@ -178,31 +190,20 @@ var dnsConfig = {
     "+.ntp.org.cn",
     "+.pool.ntp.org"
   ],
-  // 国内 DoH 的引导解析保留 IPv4，避免依赖物理网卡的 IPv6。
-  "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-  "direct-nameserver": [
-    "https://dns.alidns.com/dns-query",
-    "https://doh.pub/dns-query"
-  ],
+  // 引导解析同样采用 IPv4 加密 DoH（Mihomo 支持加密 IP），彻底消除明文 53 端口依赖。
+  "default-nameserver": directDns.slice(),
+  "direct-nameserver": directDns.slice(),
   "nameserver": foreignDns.slice(),
   "nameserver-policy": {
     "geosite:private": [
       "system"
     ],
     "+.googleapis.cn": foreignDns.slice(),
-    "geosite:apple-cn": [
-      "https://dns.alidns.com/dns-query",
-      "https://doh.pub/dns-query"
-    ],
-    "geosite:cn": [
-      "https://dns.alidns.com/dns-query",
-      "https://doh.pub/dns-query"
-    ]
+    "geosite:apple-cn": directPolicyDns.slice(),
+    "geosite:microsoft@cn": directPolicyDns.slice(),
+    "geosite:cn": directPolicyDns.slice()
   },
-  "proxy-server-nameserver": [
-    "https://dns.alidns.com/dns-query",
-    "https://doh.pub/dns-query"
-  ]
+  "proxy-server-nameserver": directDns.slice()
 };
 
 var tunConfig = {
@@ -297,9 +298,18 @@ var rules = [].concat(
     "AND,((NETWORK,udp),(DST-PORT,19302-19309)),REJECT",
 
     // ================= 3. 已知国内域名 UDP 443/8443 抑制（零 DNS 解析） =================
-    // 优先将国内网站 HTTP/3 退回高速 TCP 直连；浏览器不会绕道 VPS
+    // 优先将国内网站及苹果/微软国内 CDN 的 HTTP/3 退回高速 TCP 直连；浏览器不会绕道 VPS
+    "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,apple-cn)),REJECT",
+    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,apple-cn)),REJECT",
+    "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,microsoft@cn)),REJECT",
+    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,microsoft@cn)),REJECT",
     "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,cn)),REJECT",
     "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,cn)),REJECT",
+
+    // ================= 3b. 苹果/微软官方国内 CDN TCP 直连（置前避免被第 4 层 geolocation-!cn 遮蔽） =================
+    // 仅限 TCP 放行，非标 UDP 仍向下走第 6 层防 WebRTC 泄露；整张 cn 表留在第 7 层以避开上游 cn.list 误收录域名
+    "AND,((NETWORK,tcp),(GEOSITE,apple-cn)),国内直连",
+    "AND,((NETWORK,tcp),(GEOSITE,microsoft@cn)),国内直连",
 
     // ================= 4. 海外域名与规则集优先分流（浏览器下载海外资源直接走此层） =================
     "RULE-SET,Telegram,国外代理",
@@ -321,6 +331,7 @@ var rules = [].concat(
   [
     // ================= 7. 国内常规域名与 IP 直连（浏览器下载国内资源走此层） =================
     "GEOSITE,apple-cn,国内直连",
+    "GEOSITE,microsoft@cn,国内直连",
     "GEOSITE,cn,国内直连",
     "GEOIP,CN,国内直连",
 
