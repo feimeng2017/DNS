@@ -169,7 +169,7 @@ var dnsConfig = {
   "use-system-hosts": false,
   "enhanced-mode": "fake-ip",
   "fake-ip-range": "198.18.0.1/16",
-  // 与 tun.inet6-address (2001:2::1/126) 错开，同属 RFC 5180 (2001:2::/48) 且互不重叠
+  // IPv6 Fake-IP 地址池使用 RFC 5180 的基准测试前缀。
   "fake-ip-range6": "2001:2:0:1::1/64",
   "fake-ip-filter-mode": "blacklist",
   "fake-ip-filter": [
@@ -207,7 +207,6 @@ var dnsConfig = {
 var tunConfig = {
   "enable": true,
   "stack": "mips",
-  "inet6-address": ["2001:2::1/126"],
   "dns-hijack": ["any:53", "tcp://any:53"],
   "auto-route": true,
   "auto-redirect": false,
