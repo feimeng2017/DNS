@@ -1,8 +1,6 @@
 // DNS.js 方案 A 完整优化版（国内 UDP 白名单制，不保留 NTP 123 直连）。
 // 建议在 Windows 桌面浏览器配合方案 C（WebRtcLocalhostIpHandling = disable_non_proxied_udp）封堵本机公网 IPv6 host 候选。
-// 基线要求：Mihomo v1.19.32+（推荐 v1.19.34+），请在客户端确认规则模式及 TUN 已启用。
-// 版本依据：v1.19.27 (empty-fallback)、v1.19.28 (default-selected)、v1.19.29 (override-expr)、
-//          v1.19.31 (stack: mips)、v1.19.32 (mips 设为默认并修复 UDP/ICMP 对齐)。
+// FlClash Concord 兼容版。外部订阅节点的 UDP 设置由订阅源和内核决定。
 // 说明：保留第 1 层下载器/微信/游戏等直连例外；其余未入白名单的国内非标 UDP 均不直连。
 
 var selectBaseOption = {
@@ -18,10 +16,6 @@ var loadBalanceBaseOption = {
   "max-failed-times": 2,
   "hidden": false
 };
-
-// proxy-providers 缺省 UDP 补齐表达式（Mihomo v1.19.29+ override-expr）：
-// 仅对未显式配置 udp（或 udp 为 null）的订阅节点补齐 udp: true，严格保留单节点显式声明的 udp: false。
-var PROVIDER_UDP_FALLBACK_EXPR = "(select(.udp == null) | .udp) = true";
 
 // 专用下载器进程白名单（仅匹配下载软件自身进程，不拦截浏览器网页；喜欢尝鲜新下载器时在此增删进程名即可）
 var directDownloaderProcesses = [
@@ -370,34 +364,6 @@ function main(config) {
       var proxy = config.proxies[j];
       if (proxy && typeof proxy === "object" && typeof proxy.udp === "undefined") {
         proxy.udp = true;
-      }
-    }
-  }
-
-  // 兜底补齐 2：对 proxy-providers 不再注入会强制覆盖单节点的 override.udp: true；
-  // 改为在未显式配置 override.udp 时追加 Mihomo v1.19.29+ 的 override-expr 条件表达式，
-  // 仅给订阅中漏写 udp 的节点补 true，同时完整保留单节点自带的 udp: false（支持重复调用幂等）。
-  if (hasProviders) {
-    var providers = config["proxy-providers"];
-    var providerKeys = Object.keys(providers);
-    for (var i = 0; i < providerKeys.length; i++) {
-      var pName = providerKeys[i];
-      var provider = providers[pName];
-      if (provider && typeof provider === "object" && !Array.isArray(provider)) {
-        var existingOverride = (provider.override && typeof provider.override === "object" && !Array.isArray(provider.override))
-          ? provider.override
-          : {};
-        if (typeof existingOverride.udp === "undefined") {
-          var existingExprs = Array.isArray(existingOverride["override-expr"])
-            ? existingOverride["override-expr"].slice()
-            : [];
-          if (existingExprs.indexOf(PROVIDER_UDP_FALLBACK_EXPR) === -1) {
-            existingExprs.push(PROVIDER_UDP_FALLBACK_EXPR);
-          }
-          provider.override = mergeOptions(existingOverride, {
-            "override-expr": existingExprs
-          });
-        }
       }
     }
   }
