@@ -1,22 +1,19 @@
-// DNS.js 方案 A 完整优化版（国内 UDP 白名单制，不保留 NTP 123 直连）。
-// 建议在 Windows 桌面浏览器配合方案 C（WebRtcLocalhostIpHandling = disable_non_proxied_udp）封堵本机公网 IPv6 host 候选。
-// FlClash Concord 兼容版。外部订阅节点的 UDP 设置由订阅源和内核决定。
-// 说明：保留第 1 层下载器/微信/游戏等直连例外；其余未入白名单的国内非标 UDP 均不直连。
-
-var selectBaseOption = {
-  "hidden": false
-};
-
-var loadBalanceBaseOption = {
-  "interval": 120,
-  "timeout": 5000,
-  "url": "https://www.google.com/generate_204",
-  "expected-status": 204,
-  "lazy": true,
-  "max-failed-times": 2,
-  "hidden": false
-};
-
+// SB-Chain 独立 YouTube + 全局禁 QUIC 版（UDP 443/8443 退回 TCP）| Mihomo 和 Concord 通用覆写。兼容原版 fscarmen 单机 /clash、/clash2 与 SB-Chain 双机 /all。
+// v2：原版 /clash 的节点通过 proxy-providers 加载，线路负载用 use 引入。
+// /clash2、/all 的内联节点按名称分类。双机继续用 /all，远程节点集合仅作普通线路来源。
+// 两个版本只选一个。单机订阅下，“国外代理”“YouTube”“Google服务”都走线路负载。
+// 分流规则：
+// 1. 第 2 层后全局 REJECT UDP 443/8443（合并替代原第 3、5 层国内 QUIC 抑制），使海外 HTTP/3 站点回退高速 TCP，避开落地机 UDP 出站瓶颈；
+// 2. 将 YouTube（含对应 DNS 策略）单独拆分为独立策略组，可手动选择“落地负载 / 线路负载”，Google服务仍包含除 YouTube 外的全部谷歌服务。
+// 两个客户端使用同一文件，选规则模式，不叠加旧版 DNS 覆写。
+// 落地机故障时，保持“国外代理 → 落地负载”可等待恢复。手动切换后需手动改回。
+// 为避免国外请求被进程白名单直连，原下载器、游戏和聊天进程白名单默认关闭。
+// 如确有需要可改为 true，届时这些进程会绕过代理，包括它们对海外服务器的访问。
+var restoreOldDirectApps = false;
+var videoExtra = ["twitch.tv","ttvnw.net","jtvnw.net","twitchcdn.net"];
+var googleThirdParty = ["recaptcha.net","firebaseio.com","firebaseapp.com","firebaseappcheck.googleapis.com","identitytoolkit.googleapis.com","securetoken.googleapis.com"];
+var googleEssential = ["accounts.google.com","oauth2.googleapis.com","googleapis.cn","gvt1.com","gvt2.com","gvt3.com","xn--ngstr-lra8j.com","gemini.google.com"];
+// 使用可识别域名分流，不能根据网页路径识别共用的验证码或任意嵌入视频。
 // 专用下载器进程白名单（仅匹配下载软件自身进程，不拦截浏览器网页；喜欢尝鲜新下载器时在此增删进程名即可）
 var directDownloaderProcesses = [
   // --- Windows 下载器 / BT / 网盘客户端 ---
@@ -65,6 +62,19 @@ var directDownloaderProcesses = [
   "com.bittorrent.client"
 ];
 
+// 浏览器防 WebRTC 裸 IP / 非标端口兜底进程列表（Windows + Android；iOS 由上方 STUN 层与系统环境处理）
+var browserAntiLeakProcesses = [
+  "msedge.exe",
+  "msedgewebview2.exe",
+  "chrome.exe",
+  "firefox.exe",
+  "brave.exe",
+  "com.microsoft.emmx",
+  "com.android.chrome",
+  "org.mozilla.firefox",
+  "com.brave.browser"
+];
+
 function buildProcessRules(list, target) {
   var out = [];
   for (var i = 0; i < list.length; i++) {
@@ -73,28 +83,13 @@ function buildProcessRules(list, target) {
   return out;
 }
 
-function appendDnsTag(list, tag) {
+function buildBrowserUdpAntiLeakRules(list) {
   var out = [];
   for (var i = 0; i < list.length; i++) {
-    out.push(list[i] + tag);
+    out.push("AND,((PROCESS-NAME," + list[i] + "),(NETWORK,udp)),国外代理");
+    out.push("AND,((PROCESS-NAME," + list[i] + "),(NETWORK,udp)),REJECT");
   }
   return out;
-}
-
-function mergeOptions(base, extra) {
-  var result = {};
-  var key;
-  for (key in base) {
-    if (Object.prototype.hasOwnProperty.call(base, key)) {
-      result[key] = base[key];
-    }
-  }
-  for (key in extra) {
-    if (Object.prototype.hasOwnProperty.call(extra, key)) {
-      result[key] = extra[key];
-    }
-  }
-  return result;
 }
 
 var ruleProviders = {
@@ -140,36 +135,29 @@ var foreignDns = [
   "https://8.8.8.8/dns-query#国外代理"
 ];
 
-// 引导 DoH（专供 default-nameserver）：采用阿里双加密 IPv4 端点（证书 SAN 均含 223.5.5.5 与 223.6.6.6），
-// 避免单点故障，且用于安全引导解析 doh.pub 等域名型 DoH，无需明文 53 引导。
-var bootstrapDns = [
-  "https://223.5.5.5/dns-query",
-  "https://223.6.6.6/dns-query"
-];
-
-// 国内 DoH：保留阿里 IP 端点，DNSPod 按官方公告迁移至推荐域名 doh.pub（规避 1.12.12.12 裸 IP 证书到期/停维风险）。
+// 国内 DoH 使用官方 IPv4 端点（证书 SAN 均含对应 IP），免去明文 53 引导与物理网卡 IPv6 依赖。
 var directDns = [
   "https://223.5.5.5/dns-query",
-  "https://doh.pub/dns-query"
+  "https://1.12.12.12/dns-query"
 ];
 
-// 用于 nameserver-policy：由 directDns 自动派生并显式标注 #DIRECT，直接出站不回查路由规则表。
-var directPolicyDns = appendDnsTag(directDns, "#DIRECT");
+// 用于 nameserver-policy：显式标注 #DIRECT，在 respect-rules: true 下直接出站不回查路由规则表。
+var directPolicyDns = [
+  "https://223.5.5.5/dns-query#DIRECT",
+  "https://1.12.12.12/dns-query#DIRECT"
+];
 
 var dnsConfig = {
   "enable": true,
   "ipv6": true,
   "cache-algorithm": "arc",
-  // 当前 nameserver 与 nameserver-policy 均已显式指定 #出口 或 system（且 default/direct/proxy-server-nameserver
-  // 在内核源码中不受 respect-rules 影响）；保留此项作为日后新增无标签上游时的路由安全阀。
   "respect-rules": true,
-  // 建议保留：确保直连的 geosite:private（内网/NAS/公司域名）继承走 system DNS，而非发往公网 DoH。
   "direct-nameserver-follow-policy": true,
   "use-hosts": true,
   "use-system-hosts": false,
   "enhanced-mode": "fake-ip",
   "fake-ip-range": "198.18.0.1/16",
-  // IPv6 Fake-IP 地址池使用 RFC 5180 的基准测试前缀。
+  // 若自定义 VPN 地址，请确保它与下面的 Fake-IP 地址池不重叠。
   "fake-ip-range6": "2001:2:0:1::1/64",
   "fake-ip-filter-mode": "blacklist",
   "fake-ip-filter": [
@@ -188,8 +176,8 @@ var dnsConfig = {
     "+.ntp.org.cn",
     "+.pool.ntp.org"
   ],
-  // 引导仅使用双加密 IP 上游。geosite:private 仍交给 system 解析，可能涉及局域网明文 53。
-  "default-nameserver": bootstrapDns.slice(),
+  // 外部解析使用 IPv4 地址的 DoH，私有域名按下方策略交给系统。
+  "default-nameserver": directDns.slice(),
   "direct-nameserver": directDns.slice(),
   "nameserver": foreignDns.slice(),
   "nameserver-policy": {
@@ -204,12 +192,12 @@ var dnsConfig = {
   "proxy-server-nameserver": directDns.slice()
 };
 
+// Mihomo 沿用原版 mixed，Concord 使用其内置网络栈。
 var tunConfig = {
+  "stack": "mixed",
   "enable": true,
-  "stack": "mips",
   "dns-hijack": ["any:53", "tcp://any:53"],
   "auto-route": true,
-  "auto-redirect": false,
   "auto-detect-interface": true,
   "strict-route": true,
   "route-exclude-address": [
@@ -233,44 +221,31 @@ var tunConfig = {
 
 var rules = [].concat(
   [
-    // 局域网/私有与保留地址硬 DIRECT：用于显式代理端口入站及规则兜底；
+    // 局域网/私有与保留地址统一走国内直连：用于显式代理端口入站及规则兜底；
     // TUN route-exclude-address 另在 OS 路由层一一对应排除
-    "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
-    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-    "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
-    "IP-CIDR,240.0.0.0/4,DIRECT,no-resolve",
-    "IP-CIDR6,::/128,DIRECT,no-resolve",
-    "IP-CIDR6,::1/128,DIRECT,no-resolve",
-    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-    "IP-CIDR6,fec0::/10,DIRECT,no-resolve",
-    "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
-
-    // 基础必要国外代理服务（附相邻 UDP REJECT：防止单节点声明不支持 UDP 时穿透至第 1 层进程直连）
-    "DOMAIN-SUFFIX,googleapis.cn,国外代理",
-    "AND,((NETWORK,udp),(DOMAIN-SUFFIX,googleapis.cn)),REJECT",
-    "DOMAIN-SUFFIX,gvt1.com,国外代理",
-    "AND,((NETWORK,udp),(DOMAIN-SUFFIX,gvt1.com)),REJECT",
-    "DOMAIN-SUFFIX,gvt2.com,国外代理",
-    "AND,((NETWORK,udp),(DOMAIN-SUFFIX,gvt2.com)),REJECT",
-    "DOMAIN-SUFFIX,gvt3.com,国外代理",
-    "AND,((NETWORK,udp),(DOMAIN-SUFFIX,gvt3.com)),REJECT",
-    "DOMAIN-SUFFIX,xn--ngstr-lra8j.com,国外代理",
-    "AND,((NETWORK,udp),(DOMAIN-SUFFIX,xn--ngstr-lra8j.com)),REJECT"
+    "IP-CIDR,0.0.0.0/8,国内直连,no-resolve",
+    "IP-CIDR,10.0.0.0/8,国内直连,no-resolve",
+    "IP-CIDR,100.64.0.0/10,国内直连,no-resolve",
+    "IP-CIDR,127.0.0.0/8,国内直连,no-resolve",
+    "IP-CIDR,169.254.0.0/16,国内直连,no-resolve",
+    "IP-CIDR,172.16.0.0/12,国内直连,no-resolve",
+    "IP-CIDR,192.168.0.0/16,国内直连,no-resolve",
+    "IP-CIDR,224.0.0.0/4,国内直连,no-resolve",
+    "IP-CIDR,240.0.0.0/4,国内直连,no-resolve",
+    "IP-CIDR6,::/128,国内直连,no-resolve",
+    "IP-CIDR6,::1/128,国内直连,no-resolve",
+    "IP-CIDR6,fc00::/7,国内直连,no-resolve",
+    "IP-CIDR6,fe80::/10,国内直连,no-resolve",
+    "IP-CIDR6,fec0::/10,国内直连,no-resolve",
+    "IP-CIDR6,ff00::/8,国内直连,no-resolve"
   ],
 
-  // ================= 1. 进程与应用特权白名单层（允许直连 TCP 与 UDP） =================
-  // 日后若新装需要直连 UDP 的国服 P2P 游戏、远控软件或国内会议软件，将进程名/包名增补至此处。
+  // ================= 1. 进程与应用特权补丁层（下载器直连、P2P 游戏与实时通讯） =================
   // 1a. 专用下载器进程直连（不干扰浏览器网页下载的国内外分流判断）
-  buildProcessRules(directDownloaderProcesses, "国内直连"),
+  restoreOldDirectApps ? buildProcessRules(directDownloaderProcesses, "国内直连") : [],
 
-  [
-    // 1b. P2P 游戏与桌面/移动端核心实时通讯（保障语音/视频/对局 STUN 与媒体流统一走国内直连）
+    // 1b. P2P 游戏与桌面/移动端核心实时通讯（保障语音/视频/对局 STUN 与媒体流统一走国内直连，已剔除浏览器网页子进程）
+  restoreOldDirectApps ? [
     "PROCESS-NAME,heroes.exe,国内直连",          // 洛奇英雄传 (核心对局/动态 P2P 房主 UDP 直连)
     "PROCESS-NAME,Weixin.exe,国内直连",          // 微信 4.0+ 新架构主进程
     "PROCESS-NAME,WeChat.exe,国内直连",          // 微信 3.x 旧版及国际版桌面进程
@@ -283,12 +258,13 @@ var rules = [].concat(
     "PROCESS-NAME,com.tencent.wework,国内直连",  // Android 企业微信
     "PROCESS-NAME,com.tencent.wemeet.app,国内直连", // Android 腾讯会议
 
+  ] : [], [
     // ================= 1c. 阻断 DoT / DoQ (TCP/UDP 853) 绕过 dns-hijack =================
-    // 仅拒绝走到本条的 TCP/UDP 853，无法覆盖 DoH 443，也不保证严格加密客户端会回退。
+    // 防止系统或应用直连国内/第三方 853 加密 DNS 绕过 Fake-IP 与端口 53 劫持，强制退回内核 DNS 统一分流
     "DST-PORT,853,REJECT",
 
-    // ================= 2. STUN / TURN 高优先级捕获层（同时覆盖 TCP/UDP，附 UDP REJECT 防穿透） =================
-    // 捕获浏览器及非特权应用的 STUN/TURN（含 TURN-over-TCP/TLS 3478/5349）；单节点不支持 UDP 时相邻 REJECT 防穿透
+    // ================= 2. STUN / TURN 高优先级捕获层（附 UDP REJECT 防穿透兜底） =================
+    // 捕获浏览器及非特权应用的 STUN/TURN 探测；若手动切换为不支持 UDP 的单节点，相邻 REJECT 阻断 UDP 防止向下穿透泄露
     "GEOSITE,category-stun,国外代理",
     "AND,((NETWORK,udp),(GEOSITE,category-stun)),REJECT",
     "DOMAIN-KEYWORD,stun,国外代理",
@@ -300,17 +276,14 @@ var rules = [].concat(
     "DST-PORT,19302-19309,国外代理",
     "AND,((NETWORK,udp),(DST-PORT,19302-19309)),REJECT",
 
-    // ================= 3. 已知国内域名 UDP 443/8443 抑制（零 DNS 解析，必须保留） =================
-    // 阻止国内网站及苹果/微软国内 CDN 的 HTTP/3 QUIC 落入第 7 层绕道 VPS，迫使客户端退回国内高速 TCP 直连
-    "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,apple-cn)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,apple-cn)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,microsoft@cn)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,microsoft@cn)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,443),(GEOSITE,cn)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOSITE,cn)),REJECT",
-
-    // ================= 3b. 苹果/微软国内集合 TCP 直连（置前避免被第 4 层 geolocation-!cn 后缀遮蔽） =================
-    // 仅放行 TCP；对应非标 UDP 向下落入第 7 层走国外代理/拒绝
+    // ================= 2b. 全局 HTTP/3 (QUIC, UDP 443/8443) 抑制（强制退回高速 TCP） =================
+    // 合并覆盖国内外站点（含 YouTube / Cloudflare / 国内 CDN 及 443/8443 裸 IP STUN），避免海外 QUIC 走落地机 UDP 出站限速；
+    // 不影响外层代理协议（Hysteria2 / TUIC）、DoH（TCP 443）以及游戏/语音等高位 UDP 端口
+    "AND,((NETWORK,udp),(DST-PORT,443)),REJECT",
+    "AND,((NETWORK,udp),(DST-PORT,8443)),REJECT"
+  ], sbServiceRules(), [
+    // ================= 3b. 苹果/微软官方国内 CDN TCP 直连（置前避免被第 4 层 geolocation-!cn 遮蔽） =================
+    // 仅限 TCP 放行，非标 UDP 仍向下走第 6 层防 WebRTC 泄露；整张 cn 表留在第 7 层以避开上游 cn.list 误收录域名
     "AND,((NETWORK,tcp),(GEOSITE,apple-cn)),国内直连",
     "AND,((NETWORK,tcp),(GEOSITE,microsoft@cn)),国内直连",
 
@@ -318,113 +291,145 @@ var rules = [].concat(
     "RULE-SET,Telegram,国外代理",
     "AND,((NETWORK,udp),(RULE-SET,Telegram)),REJECT",
     "GEOSITE,geolocation-!cn,国外代理",
-    "AND,((NETWORK,udp),(GEOSITE,geolocation-!cn)),REJECT",
+    "AND,((NETWORK,udp),(GEOSITE,geolocation-!cn)),REJECT"
+  ],
 
-    // ================= 5. 未知域名/纯 IP 的国内 UDP 443/8443 抑制（必须保留） =================
-    // 置于 geolocation-!cn 之后：阻断未收录国内 CDN 站点的 HTTP/3 QUIC 绕道 VPS，迫使其退回第 6 层国内 TCP 直连。
-    // 注：GEOIP 对域名请求可能触发 DNS 解析；第 1 层白名单进程不受此限。
-    "AND,((NETWORK,udp),(DST-PORT,443),(GEOIP,CN)),REJECT",
-    "AND,((NETWORK,udp),(DST-PORT,8443),(GEOIP,CN)),REJECT",
+  // ================= 6. 浏览器非标 UDP 防 WebRTC 裸 IP 泄露兜底 =================
+  // 后置于上方全局 HTTP/3 抑制规则（网页已退回 TCP），前置于 GEOSITE,cn / GEOIP,CN；
+  // 拦截网页硬编码大陆 IP + 非标端口（如 UDP 50000）或冷门国内域名 WebRTC 探测
+  buildBrowserUdpAntiLeakRules(browserAntiLeakProcesses),
 
-    // ================= 6. 国内常规域名与 IP 直连（方案 A：仅放行 TCP，彻底封堵未知进程国内非标 UDP） =================
-    // 所有未入第 1 层白名单的国内非标 UDP（含无法识别进程、列表外浏览器、iOS、以及国内 NTP UDP 123）均跳过本层，
-    // 统一落入第 7 层走国外代理（若单节点声明不支持 UDP 则 REJECT），不再依赖进程识别防泄露。
+  [
+    // ================= 7. 国内常规域名与 IP 直连（浏览器下载国内资源走此层） =================
     "AND,((NETWORK,tcp),(GEOSITE,cn)),国内直连",
     "AND,((NETWORK,tcp),(GEOIP,CN)),国内直连",
 
-    // ================= 7. 最终兜底出站 =================
-    // 剩余全部 UDP（含境外 UDP 及未入白名单的国内非标 UDP）优先走国外代理；单节点声明不支持 UDP 时明确 REJECT，
-    // 避免 MATCH 跳过后内核静默回退 DIRECT。
-    // 注意：当国外代理选中“国外负载均衡”时，LoadBalance.SupportUDP() 恒返回 !disableUDP (true)，不会触发相邻 REJECT，
-    // 哈希落到 udp: false 节点时将直接转发报错（不会泄露回 DIRECT）。最后保留 MATCH 兼容客户端。
+    // ================= 8. 最终兜底出站 =================
+    // 明确指定 TCP 和 UDP 的去向，最后只保留一条拒绝规则。
+    "NETWORK,tcp,国外代理",
     "NETWORK,udp,国外代理",
-    "NETWORK,udp,REJECT",
-    "MATCH,国外代理"
+    "MATCH,REJECT"
   ]
 );
 
+
+function mergeOptions(base, extra) {
+  var result = {}, k;
+  for (k in base) if (Object.prototype.hasOwnProperty.call(base, k)) result[k] = base[k];
+  for (k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) result[k] = extra[k];
+  return result;
+}
+function sbServiceRules() {
+  var list = [];
+  function push(kind, value, group) {
+    list.push(kind + "," + value + "," + group);
+    list.push("AND,((NETWORK,udp),(" + kind + "," + value + ")),REJECT");
+  }
+  function domains(dom, dest) {
+    for (var i = 0; i < dom.length; ++i) push("DOMAIN-SUFFIX", dom[i], dest);
+  }
+  domains(googleThirdParty, "Google服务");
+  domains(videoExtra, "国外代理");
+  push("GEOSITE", "youtube", "YouTube");
+  push("GEOSITE", "netflix", "国外代理");
+  domains(googleEssential, "Google服务");
+  push("GEOSITE", "google", "Google服务");
+  return list;
+}
+function sbDns(group) {
+  return ["https://1.1.1.1/dns-query#" + group,"https://8.8.8.8/dns-query#" + group];
+}
 function main(config) {
-  var hasProxies = Boolean(config && config.proxies && Array.isArray(config.proxies) && config.proxies.length > 0);
-  var hasProviders = Boolean(
-    config &&
-    typeof config["proxy-providers"] === "object" &&
-    config["proxy-providers"] !== null &&
-    !Array.isArray(config["proxy-providers"]) &&
-    Object.keys(config["proxy-providers"]).length > 0
-  );
-
-  if (!hasProxies && !hasProviders) {
-    throw new Error("配置文件中未找到任何代理节点或订阅源 (proxies / proxy-providers)");
-  }
-
-  // 兜底补齐 1：仅在常规 proxies 节点未显式配置 udp 字段时默认开启 UDP；尊重已明确声明 udp: false 的节点
-  if (hasProxies) {
-    for (var j = 0; j < config.proxies.length; j++) {
-      var proxy = config.proxies[j];
-      if (proxy && typeof proxy === "object" && typeof proxy.udp === "undefined") {
-        proxy.udp = true;
-      }
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    throw new Error("未收到 Clash 配置。请先导入原版 /clash2 或双机 /all 订阅。");
+  var normal = [], chain = [], list = config.proxies;
+  var providers = config["proxy-providers"];
+  if (providers != null && (typeof providers !== "object" || Array.isArray(providers)))
+    throw new Error("proxy-providers 格式不正确。单机请使用原版 /clash2 订阅。");
+  var sources = providers ? Object.keys(providers) : [];
+  // 原版 /clash 的 proxies: 可能在解析后变成 null、空数组或缺失。
+  if (list == null) list = [];
+  if (!Array.isArray(list)) throw new Error("proxies 需要是节点列表。请检查订阅格式。");
+  if (!list.length && !sources.length)
+    throw new Error("订阅没有节点或节点来源。请更新单机 /clash2 或双机 /all 订阅。");
+  if (config.proxies == null) config.proxies = list;
+  for (var j = 0; j < list.length; j++) {
+    var p = list[j];
+    if (!p || typeof p.name !== "string") throw new Error("节点名称缺失");
+    // 原版会在 Reality 节点顶层附带关闭的 brutal-opts。只清理未启用的这项。
+    if (p.type === "vless" && p["brutal-opts"] && p["brutal-opts"].enabled === false) {
+      delete p["brutal-opts"];
     }
+    if (p.name.indexOf("[链式] ") === 0) chain.push(p.name);
+    else normal.push(p.name);
   }
-
-  var groupLoadBalance = mergeOptions(loadBalanceBaseOption, {
-    "name": "国外负载均衡",
-    "type": "load-balance",
-    "strategy": "consistent-hashing",
-    "include-all": true,
-    "exclude-filter": "官网|套餐|流量|异常|剩余",
-    "empty-fallback": "REJECT",
-    "icon": "https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons/adjust.svg"
-  });
-
-  var groupProxy = mergeOptions(selectBaseOption, {
-    "name": "国外代理",
-    "type": "select",
-    "proxies": ["国外负载均衡"],
-    "include-all": true,
-    "exclude-filter": "官网|套餐|流量|异常|剩余",
-    "empty-fallback": "REJECT",
-    "url": "https://www.google.com/generate_204",
-    "timeout": 3000,
-    "expected-status": 204,
-    "icon": "https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons/adjust.svg"
-  });
-
-  // 注意：国内直连默认选择 DIRECT；若手动切为国外代理且所选单节点不支持 UDP，第 1/6 层无配对 UDP REJECT。
-  var groupDirect = mergeOptions(selectBaseOption, {
-    "name": "国内直连",
-    "type": "select",
-    "proxies": ["DIRECT", "国外代理"],
-    "default-selected": "DIRECT",
-    "icon": "https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons/link.svg"
-  });
-
-  var proxyGroups = [groupProxy, groupLoadBalance, groupDirect];
-
+  function balance(name, items) {
+    return {
+      name: name, type: "load-balance", strategy: "consistent-hashing",
+      proxies: items, url: "https://www.google.com/generate_204",
+      interval: 300, timeout: 3000, lazy: true, "max-failed-times": 3
+    };
+  }
+  function select(name, items) {
+    return {name:name, type:"select", proxies:items.slice(), "default-selected":items[0], "empty-fallback":"REJECT"};
+  }
+  var proxyGroups = [], exits = [];
+  var hasLine = normal.length > 0 || sources.length > 0;
+  if (hasLine) {
+    var line = balance("线路负载", normal);
+    if (sources.length) {
+      // 不在 JS 里请求订阅，保留原始地址、更新周期和健康检查，由内核加载。
+      line.use = sources.slice();
+      line["exclude-filter"] = "^\\[链式\\] ";
+      line["empty-fallback"] = "REJECT";
+    }
+    proxyGroups.push(line);
+  }
+  if (chain.length) {
+    proxyGroups.push(balance("落地负载", chain));
+    exits.push("落地负载");
+  }
+  if (hasLine) exits.push("线路负载");
+  proxyGroups.push(select("国外代理", exits), select("YouTube", exits), select("Google服务", exits), select("国内直连", ["DIRECT"]));
+  // 同一脚本环境刷新订阅时，避免共用上次返回的可变配置。
+  var dns = JSON.parse(JSON.stringify(dnsConfig));
+  var pol = dns["nameserver-policy"];
+  pol["geosite:youtube"] = sbDns("YouTube");
+  pol["geosite:netflix"] = sbDns("国外代理");
+  pol["geosite:google"] = sbDns("Google服务");
+  function setDns(doms,g) {
+    for (var i=0;i<doms.length;i++) pol["+."+doms[i]]=sbDns(g);
+  }
+  setDns(googleThirdParty,"Google服务");
+  setDns(googleEssential,"Google服务");
+  setDns(videoExtra,"国外代理");
+  config["mode"]="rule";
   config["ipv6"] = true;
   config["unified-delay"] = true;
   config["tcp-concurrent"] = true;
   config["find-process-mode"] = "strict";
 
-  var existingTun = (config["tun"] && typeof config["tun"] === "object" && !Array.isArray(config["tun"])) ? config["tun"] : {};
-  config["sniffer"] = snifferConfig;
-  config["dns"] = dnsConfig;
-  config["tun"] = mergeOptions(existingTun, tunConfig);
+  var existingTun = (config["tun"] && typeof config["tun"] === "object") ? config["tun"] : {};
+  config["sniffer"] = JSON.parse(JSON.stringify(snifferConfig));
+  config["dns"] = dns;
+  config["tun"] = mergeOptions(existingTun, JSON.parse(JSON.stringify(tunConfig)));
+  // 两个内核使用各自的虚拟地址默认值。移除订阅可能携带的旧版专用设置。
+  delete config["tun"]["inet6-address"];
+  delete config["tun"]["auto-redirect"];
   config["proxy-groups"] = proxyGroups;
-  config["rule-providers"] = ruleProviders;
-  config["rules"] = rules;
+  config["rule-providers"] = JSON.parse(JSON.stringify(ruleProviders));
+  config["rules"] = rules.slice();
 
   config["geodata-mode"] = false;
   config["geodata-loader"] = "memconservative";
   config["geosite-matcher"] = "succinct";
   config["geo-auto-update"] = true;
-  config["geo-update-interval"] = 720; // 720 小时 (30 天)；若网络更新稳定可按需缩短为 168 (7 天)
-  // 若本机可稳定直连 GitHub Releases，可自行去掉下方 4 个地址开头的 https://gh-proxy.com/ 前缀
+  config["geo-update-interval"] = 720; // 720 小时 (30 天)
   config["geox-url"] = {
-    "geoip": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-    "geosite": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-    "mmdb": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
-    "asn": "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
+    "geoip": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
+    "geosite": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+    "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+    "asn": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
   };
 
   config["profile"] = {
