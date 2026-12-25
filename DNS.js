@@ -360,6 +360,11 @@ function main(config) {
     if (p.type === "vless" && p["brutal-opts"] && p["brutal-opts"].enabled === false) {
       delete p["brutal-opts"];
     }
+    // 贴合实际宽带上限（上传 100 Mbps / 下载 100 MB/s ≈ 800 Mbps），避免 Brutal 超速发包引发丢包拥塞。
+    if (p.type === "hysteria2") {
+      p.up = "100 Mbps";
+      p.down = "800 Mbps";
+    }
     if (p.name.indexOf("[链式] ") === 0) chain.push(p.name);
     else normal.push(p.name);
   }
