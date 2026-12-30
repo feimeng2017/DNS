@@ -7,8 +7,9 @@
 // 2. 将 YouTube（含对应 DNS 策略）单独拆分为独立策略组，可手动选择“落地负载 / 线路负载”，Google服务仍包含除 YouTube 外的全部谷歌服务。
 // 两个客户端使用同一文件，选规则模式，不叠加旧版 DNS 覆写。
 // 落地机故障时，保持“国外代理 → 落地负载”可等待恢复。手动切换后需手动改回。
-// 为避免国外请求被进程白名单直连，原下载器、游戏和聊天进程白名单默认关闭。
-// 如确有需要可改为 true，届时这些进程会绕过代理，包括它们对海外服务器的访问。
+// 为避免国外请求被进程白名单直连，原游戏和聊天进程白名单默认关闭。
+// 如确有需要可改为 true，届时游戏和聊天进程会绕过代理，包括它们对海外服务器的访问。
+// 下载器不受此开关控制，固定按第 5 层规则分流。
 var restoreOldDirectApps = false;
 var videoExtra = ["twitch.tv","ttvnw.net","jtvnw.net","twitchcdn.net"];
 var googleThirdParty = ["recaptcha.net","firebaseio.com","firebaseapp.com","firebaseappcheck.googleapis.com","identitytoolkit.googleapis.com","securetoken.googleapis.com"];
@@ -79,6 +80,19 @@ function buildProcessRules(list, target) {
   var out = [];
   for (var i = 0; i < list.length; i++) {
     out.push("PROCESS-NAME," + list[i] + "," + target);
+  }
+  return out;
+}
+
+function buildDownloaderRules(list) {
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var p = "(PROCESS-NAME," + list[i] + ")";
+    out.push("AND,(" + p + ",(GEOSITE,cn)),国内直连");
+    out.push("AND,(" + p + ",(GEOIP,CN)),国内直连");
+    out.push("AND,(" + p + ",(DOMAIN-REGEX,.)),国外代理");
+    out.push("AND,((NETWORK,udp)," + p + ",(DOMAIN-REGEX,.)),REJECT");
+    out.push("PROCESS-NAME," + list[i] + ",国内直连");
   }
   return out;
 }
@@ -241,9 +255,6 @@ var rules = [].concat(
   ],
 
   // ================= 1. 进程与应用特权补丁层（下载器直连、P2P 游戏与实时通讯） =================
-  // 1a. 专用下载器进程直连（不干扰浏览器网页下载的国内外分流判断）
-  restoreOldDirectApps ? buildProcessRules(directDownloaderProcesses, "国内直连") : [],
-
     // 1b. P2P 游戏与桌面/移动端核心实时通讯（保障语音/视频/对局 STUN 与媒体流统一走国内直连，已剔除浏览器网页子进程）
   restoreOldDirectApps ? [
     "PROCESS-NAME,heroes.exe,国内直连",          // 洛奇英雄传 (核心对局/动态 P2P 房主 UDP 直连)
@@ -294,12 +305,18 @@ var rules = [].concat(
     "AND,((NETWORK,udp),(GEOSITE,geolocation-!cn)),REJECT"
   ],
 
+  // ================= 5. 下载器分流 =================
+  // 已知海外域名在第 4 层走代理；此处：国内直连，其余带域名的走代理，纯 IP（BT/P2P 节点）直连。
+  buildDownloaderRules(directDownloaderProcesses),
+
   // ================= 6. 浏览器非标 UDP 防 WebRTC 裸 IP 泄露兜底 =================
   // 后置于上方全局 HTTP/3 抑制规则（网页已退回 TCP），前置于 GEOSITE,cn / GEOIP,CN；
   // 拦截网页硬编码大陆 IP + 非标端口（如 UDP 50000）或冷门国内域名 WebRTC 探测
   buildBrowserUdpAntiLeakRules(browserAntiLeakProcesses),
 
   [
+    // 上方规则未处理的国内 UDP 全部直连（STUN、QUIC、海外服务与浏览器规则仍优先）。
+    "AND,((NETWORK,udp),(GEOIP,CN)),国内直连",
     // ================= 7. 国内常规域名与 IP 直连（浏览器下载国内资源走此层） =================
     "AND,((NETWORK,tcp),(GEOSITE,cn)),国内直连",
     "AND,((NETWORK,tcp),(GEOIP,CN)),国内直连",
@@ -368,9 +385,14 @@ function main(config) {
     if (p.name.indexOf("[链式] ") === 0) chain.push(p.name);
     else normal.push(p.name);
   }
+  // proxy-providers 里的节点由内核加载，上面的循环改不到，需用 override 设置带宽（仅 hysteria 类节点使用）。
+  for (var s = 0; s < sources.length; s++) {
+    var pv = providers[sources[s]];
+    pv.override = mergeOptions(pv.override || {}, {up: "100 Mbps", down: "800 Mbps"});
+  }
   function balance(name, items) {
     return {
-      name: name, type: "load-balance", strategy: "consistent-hashing",
+      name: name, type: "load-balance", strategy: "round-robin",
       proxies: items, url: "https://www.google.com/generate_204",
       interval: 300, timeout: 3000, lazy: true, "max-failed-times": 3
     };
