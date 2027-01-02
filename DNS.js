@@ -4,6 +4,12 @@
 // 混合下载器须单独按用途核对。
 // 仅对国内规则之后的海外 UDP 443/8443 保留原版抑制，可将开关改为 false。
 var blockForeignQuic = true;
+// 2027-01-02 微信服务号兼容测试：只补充指定微信域名的直连和 DNS；不改原有全局分流。
+var wechatRealIP = true; // false：仅取消微信 Fake-IP 豁免，专用直连和 DNS 保留
+var wechatDirectDomains = [
+  "weixin.qq.com", "wx.qq.com", "wxs.qq.com", "servicewechat.com",
+  "weixinbridge.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn", "wx.gtimg.com"
+];
 var btDirectProcesses = [
   "qbittorrent.exe",
   "qbittorrent-nox.exe",
@@ -185,6 +191,8 @@ var rules = [].concat(
   buildProcessRules(btDirectProcesses,"国内直连"),
   // 服务优先于 cn/GEOIP，防止 Google 中国域名和 YouTube 交叉分类被直连。
   sbServiceRules(),
+  // 精确微信域名优先直连（TCP/UDP），置于通用 QUIC 拒绝与国内外分类之前。
+  wechatDirectDomains.map(function(domain){return "DOMAIN-SUFFIX,"+domain+",国内直连";}),
   [
     "GEOSITE,apple-cn,国内直连",
     "GEOSITE,microsoft@cn,国内直连",
@@ -330,6 +338,12 @@ function main(config) {
   setDns(googleThirdParty,"Google服务");
   setDns(googleEssential,"Google服务");
   setDns(videoExtra,"国外代理");
+  // 与路由使用同一域名清单；在生成的 DNS 对象中补充国内 DoH 与可选 real-IP 例外。
+  for (var w=0;w<wechatDirectDomains.length;w++) {
+    var wechatPattern = "+."+wechatDirectDomains[w];
+    pol[wechatPattern] = directPolicyDns.slice();
+    if (wechatRealIP) dns["fake-ip-filter"].push(wechatPattern);
+  }
   pol["+.cn.pool.ntp.org"] = directPolicyDns.slice();
   pol["geosite:apple-cn"] = directPolicyDns.slice();
   pol["geosite:microsoft@cn"] = directPolicyDns.slice();
